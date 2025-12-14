@@ -20,9 +20,10 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import functools
+import gc
 import logging
 import threading
-from typing import Awaitable, Callable, Optional, TypeVar
+from typing import Awaitable, Callable, Optional, ParamSpec, TypeVar
 
 from .threading import Interrupt
 
@@ -34,6 +35,7 @@ __all__ = [
 ]
 
 R = TypeVar("R")
+P = ParamSpec("P")
 
 _event_loop_thread = None
 
@@ -53,13 +55,13 @@ def set_event_loop_thread(thread: Optional[EventLoopThread]) -> None:
     _event_loop_thread = thread
 
 
-def async_to_sync(async_fn: Callable[..., Awaitable[R]]) -> Callable[..., R]:
+def async_to_sync(async_fn: Callable[P, Awaitable[R]]) -> Callable[P, R]:
     """Wrap an async function to run it on the event loop thread and
     synchronously wait for its result on the calling thread.
     """
 
     @functools.wraps(async_fn)
-    def wrapper(*args, **kwargs) -> R:
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
         event_loop_thread = get_event_loop_thread()
         if event_loop_thread is None:
             raise RuntimeError(
@@ -132,10 +134,15 @@ class EventLoopThread(threading.Thread):
             raise RuntimeError("Event loop is not running.")
 
         done = threading.Event()
+        result_container = []
+        exception_container = []
 
-        async def wrapped_coro() -> R:
+        async def wrapped_coro() -> None:
             try:
-                return await coro
+                result = await coro
+                result_container.append(result)
+            except BaseException as e:
+                exception_container.append((type(e), e, e.__traceback__))
             finally:
                 done.set()
 
@@ -145,7 +152,8 @@ class EventLoopThread(threading.Thread):
                 try:
                     # Use a timeout to be able to catch asynchronously
                     # raised dramatiq exceptions (Interrupt).
-                    return future.result(timeout=self.interrupt_check_ival)
+                    future.result(timeout=self.interrupt_check_ival)
+                    break
                 except concurrent.futures.TimeoutError:
                     continue
         except Interrupt as e:
@@ -159,3 +167,19 @@ class EventLoopThread(threading.Thread):
             if not done.wait(timeout=1.0):
                 raise RuntimeError("Timed out while waiting for coroutine.") from e
             raise
+        finally:
+            del future
+
+        if exception_container:
+            exc_type, exc_value, exc_tb = exception_container[0]
+            exception_container.clear()
+            try:
+                raise exc_value.with_traceback(exc_tb)
+            finally:
+                exc_type = None
+                exc_value = None
+                exc_tb = None
+                gc.collect()
+
+        if result_container:
+            return result_container[0]
