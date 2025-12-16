@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import gc
+import weakref
 from threading import get_ident
 from unittest import mock
 
@@ -80,6 +82,38 @@ def test_event_loop_thread_run_coroutine_exception(started_thread: EventLoopThre
     # the error has the correct traceback
     assert e.traceback[-2].name == "raise_error"
     assert e.traceback[-1].name == "raise_actual_error"
+
+
+def test_run_coroutine_exception_memory_leak(started_thread: EventLoopThread):
+    """Test that exceptions raised in coroutines don't cause memory leaks.
+
+    Regression test: concurrent.futures.Future retains exception references.
+    We disable GC to simulate production conditions where GC doesn't run between tasks.
+    """
+
+    class Obj:
+        pass
+
+    class CustomError(Exception):
+        def __init__(self, obj: Obj):
+            self.obj = obj
+
+    gc.disable()
+    try:
+
+        async def raise_with_obj():
+            raise CustomError(Obj())
+
+        ref: weakref.ReferenceType[Obj]
+        try:
+            started_thread.run_coroutine(raise_with_obj())
+        except CustomError as e:
+            ref = weakref.ref(e.obj)
+
+        assert ref() is None, "Object still alive - possible memory leak"
+    finally:
+        gc.enable()
+        gc.collect()
 
 
 @pytest.mark.skipif(
